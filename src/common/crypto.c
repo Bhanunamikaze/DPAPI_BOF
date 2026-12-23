@@ -388,239 +388,88 @@ BOOL kerberos_password_hash(DWORD etype, const wchar_t* password,
     return (status == 0);
 }
 
-/* ---- DPAPI key derivation (matches SharpDPAPI Crypto.DeriveKey) ----
- * pre-master key -> derived encryption + HMAC keys using DPAPI algorithm.
- * This follows the MS-BKRP / DPAPI specification:
- *   ipad = repeat(0x36, 64) XOR key
- *   opad = repeat(0x5C, 64) XOR key
- *   derived = HASH(ipad || HASH(opad))
- */
-BOOL derive_key(const BYTE* key_material, int km_len,
-                DWORD alg_hash,
-                BYTE* derived_key, int dk_len) {
-    BYTE ipad[64], opad[64];
-    int hash_size;
-
-    /* Determine hash output size */
-    switch (alg_hash) {
-        case CALG_SHA1:  hash_size = 20; break;
-        case CALG_SHA_256: hash_size = 32; break;
-        case CALG_SHA_512: hash_size = 64; break;
-        case CALG_MD5:   hash_size = 16; break;
-        default: return FALSE;
-    }
-
-    /* Build HMAC-style pads */
-    memset(ipad, 0x36, 64);
-    memset(opad, 0x5C, 64);
-
-    for (int i = 0; i < km_len && i < 64; i++) {
-        ipad[i] ^= key_material[i];
-        opad[i] ^= key_material[i];
-    }
-
-    /* hash1 = HASH(ipad) */
-    BYTE hash1[64]; /* max hash size */
-
-    switch (alg_hash) {
-        case CALG_SHA1:
-            sha1_hash(ipad, 64, hash1);
-            break;
-        case CALG_SHA_256:
-            sha256_hash(ipad, 64, hash1);
-            break;
-        case CALG_SHA_512:
-            sha512_hash(ipad, 64, hash1);
-            break;
-        default:
-            return FALSE;
-    }
-
-    /* hash2 = HASH(opad) */
-    BYTE hash2[64];
-    switch (alg_hash) {
-        case CALG_SHA1:
-            sha1_hash(opad, 64, hash2);
-            break;
-        case CALG_SHA_256:
-            sha256_hash(opad, 64, hash2);
-            break;
-        case CALG_SHA_512:
-            sha512_hash(opad, 64, hash2);
-            break;
-        default:
-            return FALSE;
-    }
-
-    /* Copy to output: first hash_size bytes from hash1, rest from hash2 */
-    int copy1 = dk_len < hash_size ? dk_len : hash_size;
-    memcpy(derived_key, hash1, copy1);
-    if (dk_len > hash_size) {
-        int copy2 = dk_len - hash_size;
-        if (copy2 > hash_size) copy2 = hash_size;
-        memcpy(derived_key + copy1, hash2, copy2);
-    }
-
-    return TRUE;
-}
-
-/* ---- Raw key derivation (for pre-key) ---- */
-BOOL derive_key_raw(const BYTE* key_material, int km_len,
-                    DWORD alg_hash,
-                    BYTE* derived_key, int dk_len) {
-    /* Same as derive_key but without the HMAC ipad/opad — just plain hash */
-    return derive_key(key_material, km_len, alg_hash, derived_key, dk_len);
-}
-
-/* ---- Decrypt DPAPI master key blob (AES256 + HMAC-SHA512 path) ---- */
-BOOL decrypt_aes256_hmac_sha512(const BYTE* key, int key_len,
-                                const BYTE* data, int data_len,
-                                BYTE** decrypted, int* dec_len) {
-    /*
-     * DPAPI masterkey decryption (new AES path):
-     * - First 32 bytes of derived key = HMAC key
-     * - Next 32 bytes = AES-256+CBC key
-     * - IV is from the blob
-     * - Verify HMAC-SHA512 over plaintext
-     */
-    if (data_len < 80) return FALSE; /* minimum: 32 hmac + 16 iv + 32 data */
-
-    /* Derive the enc key and hmac key from the pre-key */
-    BYTE derived[64]; /* 32 bytes HMAC key + 32 bytes AES key */
-    BYTE hmac_key[32], enc_key[32];
-
-    /* Use HMAC-SHA512 to derive keys */
-    if (!hmac_sha512(key, key_len, data, 16, derived))
-        return FALSE;
-
-    memcpy(hmac_key, derived, 32);
-    memcpy(enc_key, derived + 32, 32);
-
-    /* IV is the first 16 bytes of the encrypted portion */
-    const BYTE* iv = data;
-    const BYTE* enc_data = data + 16;
-    int enc_len = data_len - 16;
-
-    /* Decrypt with AES-256-CBC */
-    return aes_decrypt(enc_key, 32, iv, 16, enc_data, enc_len,
-                       decrypted, dec_len);
-}
-
-/* ---- Decrypt DPAPI master key blob (3DES + HMAC path) ---- */
-BOOL decrypt_triple_des_hmac(const BYTE* key, int key_len,
-                             const BYTE* data, int data_len,
-                             BYTE** decrypted, int* dec_len) {
-    /*
-     * DPAPI masterkey decryption (legacy 3DES path):
-     * - Derive 3DES key + HMAC key from pre-key using SHA1
-     * - Decrypt with 3DES-CBC
-     */
-    if (data_len < 32) return FALSE;
-
-    /* Derive keys */
-    BYTE derived[40]; /* 20 bytes HMAC key + 24 bytes 3DES key */
-    if (!derive_key(key, key_len, CALG_SHA1, derived, 40))
-        return FALSE;
-
-    BYTE hmac_key[20], enc_key[24];
-    memcpy(hmac_key, derived, 20);
-    memcpy(enc_key, derived + 20, 24);
-
-    /* IV is first 8 bytes */
-    const BYTE* iv = data;
-    const BYTE* enc_data = data + 8;
-    int enc_len = data_len - 8;
-
-    return triple_des_decrypt(enc_key, 24, iv, 8, enc_data, enc_len,
-                              decrypted, dec_len);
-}
-
 /* ---- DPAPI blob decrypt ----
- * Matches SharpDPAPI Crypto.DecryptBlob() */
+ * Matches SharpDPAPI Crypto.DeriveKey() + Crypto.DecryptBlob():
+ * session key derived from the masterkey SHA1 and the blob salt,
+ * then CBC decryption with an all-zero IV */
 BOOL decrypt_blob(const BYTE* encrypted, int enc_len,
                   const BYTE* key, int key_len,
                   DWORD alg_crypt, DWORD alg_hash,
+                  const BYTE* salt, int salt_len,
                   BYTE** decrypted, int* dec_len) {
-    int enc_key_len, iv_len;
-
-    /* Determine key/IV sizes based on algorithm */
-    switch (alg_crypt) {
-        case CALG_3DES:
-        case CALG_3DES_112:
-            enc_key_len = 24;
-            iv_len = 8;
-            break;
-        case CALG_AES_256:
-            enc_key_len = 32;
-            iv_len = 16;
-            break;
-        case CALG_AES_128:
-            enc_key_len = 16;
-            iv_len = 16;
-            break;
-        case CALG_AES_192:
-            enc_key_len = 24;
-            iv_len = 16;
-            break;
-        default:
-            return FALSE;
-    }
-
-    /* Derive the encryption key from the masterkey */
-    BYTE derived_key[64];
-    if (!derive_key(key, key_len, alg_hash, derived_key, enc_key_len + iv_len))
+    if (!encrypted || enc_len <= 0 || !key || !salt || salt_len <= 0 ||
+        !decrypted || !dec_len)
         return FALSE;
 
-    /* Split into enc_key and iv */
-    BYTE* enc_key = derived_key;
-    BYTE* iv = derived_key + enc_key_len;
+    if (alg_hash == CALG_HMAC) alg_hash = CALG_SHA1;
 
-    /* Decrypt */
+    /* Derive the session key */
+    BYTE session[64];
+
+    if (alg_hash == CALG_SHA_512) {
+        /* sessionKey = HMAC-SHA512(masterkey_sha1, salt) */
+        if (!hmac_sha512(key, key_len, salt, salt_len, session))
+            return FALSE;
+    } else if (alg_hash == CALG_SHA1) {
+        BYTE ipad[64], opad[64];
+        memset(ipad, 0x36, 64);
+        memset(opad, 0x5C, 64);
+        for (int i = 0; i < key_len && i < 64; i++) {
+            ipad[i] ^= key[i];
+            opad[i] ^= key[i];
+        }
+
+        /* round1 = SHA1(ipad || salt) */
+        BYTE* buf = (BYTE*)intAlloc(64 + salt_len);
+        if (!buf) return FALSE;
+        memcpy(buf, ipad, 64);
+        memcpy(buf + 64, salt, salt_len);
+        BYTE sha1_i[20];
+        BOOL ok = sha1_hash(buf, 64 + salt_len, sha1_i);
+        intFree(buf);
+        if (!ok) return FALSE;
+
+        /* round2 = SHA1(opad || round1) */
+        BYTE bufO[84];
+        memcpy(bufO, opad, 64);
+        memcpy(bufO + 64, sha1_i, 20);
+        BYTE sha1_o[20];
+        if (!sha1_hash(bufO, sizeof(bufO), sha1_o)) return FALSE;
+
+        /* DeriveKeyRaw: SHA1(ipad ^ round2) || SHA1(opad ^ round2) */
+        memset(ipad, 0x36, 64);
+        memset(opad, 0x5C, 64);
+        for (int i = 0; i < 20; i++) {
+            ipad[i] ^= sha1_o[i];
+            opad[i] ^= sha1_o[i];
+        }
+        if (!sha1_hash(ipad, 64, session)) return FALSE;
+        if (!sha1_hash(opad, 64, session + 20)) return FALSE;
+    } else {
+        return FALSE;
+    }
+
+    /* CBC with all-zero IV; key = first N bytes of the session key */
+    BYTE zero_iv[16];
+    memset(zero_iv, 0, sizeof(zero_iv));
+
     switch (alg_crypt) {
         case CALG_3DES:
         case CALG_3DES_112:
-            return triple_des_decrypt(enc_key, enc_key_len, iv, iv_len,
+            return triple_des_decrypt(session, 24, zero_iv, 8,
                                       encrypted, enc_len, decrypted, dec_len);
         case CALG_AES_256:
+            return aes_decrypt(session, 32, zero_iv, 16,
+                               encrypted, enc_len, decrypted, dec_len);
         case CALG_AES_192:
+            return aes_decrypt(session, 24, zero_iv, 16,
+                               encrypted, enc_len, decrypted, dec_len);
         case CALG_AES_128:
-            return aes_decrypt(enc_key, enc_key_len, iv, iv_len,
+            return aes_decrypt(session, 16, zero_iv, 16,
                                encrypted, enc_len, decrypted, dec_len);
         default:
             return FALSE;
     }
-}
-
-/* ---- HMAC verification ---- */
-BOOL is_valid_hmac(const BYTE* key, int key_len,
-                   const BYTE* hash_data, int hash_len,
-                   const BYTE* computed_hash, int ch_len,
-                   DWORD alg_hash) {
-    BYTE hmac_out[64]; /* max hash size */
-    int hmac_size;
-
-    switch (alg_hash) {
-        case CALG_SHA1:
-            hmac_size = 20;
-            if (!hmac_sha1(key, key_len, hash_data, hash_len, hmac_out))
-                return FALSE;
-            break;
-        case CALG_SHA_256:
-            hmac_size = 32;
-            if (!hmac_sha256(key, key_len, hash_data, hash_len, hmac_out))
-                return FALSE;
-            break;
-        case CALG_SHA_512:
-            hmac_size = 64;
-            if (!hmac_sha512(key, key_len, hash_data, hash_len, hmac_out))
-                return FALSE;
-            break;
-        default:
-            return FALSE;
-    }
-
-    if (ch_len < hmac_size) return FALSE;
-    return byte_array_equals(hmac_out, computed_hash, hmac_size);
 }
 
 /* ---- LSA AES Decrypt ----

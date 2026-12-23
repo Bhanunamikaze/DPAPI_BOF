@@ -16,6 +16,7 @@ int  array_index_of(const BYTE* haystack, int haystack_len, const BYTE* needle, 
 
 /* ---- String helpers ---- */
 char* wide_to_utf8(const wchar_t* wstr);
+char* wide_to_utf8_n(const wchar_t* wstr, int wlen);
 wchar_t* utf8_to_wide(const char* str);
 void str_to_upper(char* str);
 void str_to_lower(char* str);
@@ -51,5 +52,6 @@ char* base64_encode(const BYTE* data, int len);
 BOOL is_guid(const char* str);
 char* guid_to_string(const GUID* guid);
 BOOL  string_to_guid(const char* str, GUID* out);
+BOOL  wstring_to_guid(const wchar_t* wstr, GUID* out);
 
 #endif /* _HELPERS_H_ */

@@ -109,7 +109,7 @@ void free_dpapi_blob(DPAPI_BLOB* blob);
 BOOL describe_dpapi_blob(const BYTE* raw, int raw_len,
                          MASTERKEY_CACHE* cache,
                          BOOL unprotect,
-                         char** output);
+                         char** output, int* out_len);
 
 /* ---- Masterkey File Decryption ---- */
 BOOL decrypt_masterkey(const BYTE* mk_bytes, int mk_len,
@@ -136,10 +136,9 @@ char* get_sid_from_bkfile(const BYTE* bk_bytes, int bk_len);
 /* ---- Credential Parsing ---- */
 BOOL describe_credential(const BYTE* data, int data_len,
                          MASTERKEY_CACHE* cache,
-                         BOOL unprotect,
-                         char** output);
+                         BOOL unprotect);
 
-BOOL parse_dec_cred_blob(const BYTE* data, int data_len, char** output);
+BOOL parse_dec_cred_blob(const BYTE* data, int data_len);
 
 /* ---- Vault Parsing ---- */
 BOOL describe_vault_policy(const BYTE* data, int data_len,
@@ -180,7 +179,8 @@ BOOL pvk_triage(const BYTE* pvk_data, int pvk_len,
 /* ---- Hash output (JTR/Hashcat) ---- */
 char* format_hash(const BYTE* mk_bytes, int mk_len, const char* sid);
 
-/* ---- Backup key parsing ---- */
-BOOL parse_dec_policy_blob(const BYTE* data, int data_len, char** output);
+/* ---- Decrypted vault policy blob parsing ---- */
+BOOL parse_dec_policy_blob(const BYTE* data, int data_len,
+                           BYTE** aes128_key, BYTE** aes256_key);
 
 #endif /* _DPAPI_COMMON_H_ */
