@@ -88,7 +88,7 @@ void go(char* args, int args_len) {
     describe_dpapi_blob(blob_data, blob_len,
                         cache.count > 0 ? &cache : NULL,
                         (BOOL)unprotect,
-                        NULL);
+                        NULL, NULL);
 
     mk_cache_free(&cache);
     if (pvk) intFree(pvk);

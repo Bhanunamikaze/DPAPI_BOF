@@ -14,16 +14,8 @@ BOOL kerberos_password_hash(DWORD etype, const wchar_t* password, const wchar_t*
 BOOL decrypt_blob(const BYTE* encrypted, int enc_len,
                   const BYTE* key, int key_len,
                   DWORD alg_crypt, DWORD alg_hash,
+                  const BYTE* salt, int salt_len,
                   BYTE** decrypted, int* dec_len);
-
-/* ---- Key derivation ---- */
-BOOL derive_key(const BYTE* key_material, int km_len,
-                DWORD alg_hash,
-                BYTE* derived_key, int dk_len);
-
-BOOL derive_key_raw(const BYTE* key_material, int km_len,
-                    DWORD alg_hash,
-                    BYTE* derived_key, int dk_len);
 
 /* ---- Hash functions (via BCrypt) ---- */
 BOOL hmac_sha512(const BYTE* key, int key_len, const BYTE* data, int data_len, BYTE* out_hash);
@@ -76,20 +68,6 @@ BOOL rsa_decrypt(const BYTE* private_key, int pk_len,
 
 BOOL export_private_key(const BYTE* capi_blob, int blob_len,
                         BYTE** pkcs8, int* pkcs8_len);
-
-/* ---- DPAPI-specific crypto ---- */
-BOOL decrypt_aes256_hmac_sha512(const BYTE* key, int key_len,
-                                const BYTE* data, int data_len,
-                                BYTE** decrypted, int* dec_len);
-
-BOOL decrypt_triple_des_hmac(const BYTE* key, int key_len,
-                             const BYTE* data, int data_len,
-                             BYTE** decrypted, int* dec_len);
-
-BOOL is_valid_hmac(const BYTE* key, int key_len,
-                   const BYTE* hash_data, int hash_len,
-                   const BYTE* computed_hash, int ch_len,
-                   DWORD alg_hash);
 
 /* ---- AES-GCM (for Chrome v80+) ---- */
 BOOL aes_gcm_decrypt(const BYTE* key, int key_len,

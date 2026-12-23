@@ -515,7 +515,7 @@ static void triage_cred_file_cb(const wchar_t* path, void* ctx) {
     BeaconPrintf(CALLBACK_OUTPUT, "\n  CredFile     : %s\n", path_str ? path_str : "?");
     if (path_str) intFree(path_str);
 
-    describe_credential(data, data_len, tc->cache, tc->unprotect, NULL);
+    describe_credential(data, data_len, tc->cache, tc->unprotect);
     tc->found++;
 
     intFree(data);

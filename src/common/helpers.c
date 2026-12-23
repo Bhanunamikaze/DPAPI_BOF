@@ -79,6 +79,26 @@ char* wide_to_utf8(const wchar_t* wstr) {
     return str;
 }
 
+/* wide_to_utf8_n — convert wlen wide chars to UTF-8 without requiring NUL termination
+ * Args: wstr = source buffer (may not be NUL-terminated), wlen = wchar count */
+char* wide_to_utf8_n(const wchar_t* wstr, int wlen) {
+    if (!wstr || wlen <= 0) return NULL;
+#ifdef BOF
+    int len = KERNEL32$WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, NULL, 0, NULL, NULL);
+    if (len <= 0) return NULL;
+    char* str = (char*)intAlloc(len + 1);
+    if (!str) return NULL;
+    KERNEL32$WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, str, len, NULL, NULL);
+#else
+    int len = WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, NULL, 0, NULL, NULL);
+    if (len <= 0) return NULL;
+    char* str = (char*)intAlloc(len + 1);
+    if (!str) return NULL;
+    WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, str, len, NULL, NULL);
+#endif
+    return str;
+}
+
 /* ---- UTF-8 to wide string ---- */
 wchar_t* utf8_to_wide(const char* str) {
     if (!str) return NULL;
@@ -213,7 +233,9 @@ wchar_t** get_user_folders(int* count) {
 
         if (n >= capacity) {
             capacity *= 2;
-            folders = (wchar_t**)intRealloc(folders, capacity * sizeof(wchar_t*));
+            wchar_t** grown = (wchar_t**)intRealloc(folders, capacity * sizeof(wchar_t*));
+            if (!grown) break;
+            folders = grown;
         }
 
         /* Build full path */
@@ -299,37 +321,41 @@ BOOL parse_masterkey_file(const BYTE* data, int data_len,
                           BYTE** domain_key_bytes, int* dk_len,
                           GUID* master_key_guid) {
     /*
-     * Masterkey file layout:
-     * [0-3]   version (2)
-     * [4-7]   reserved
-     * [8-11]  reserved
-     * [12-75] GUID string (64 bytes, wide)
-     * [76-79] reserved
-     * [80-83] policy flags
-     * [84-91] masterkey len
-     * [92-99] backupkey len
-     * [100-107] credhistory len
-     * [108-115] domainkey len
-     * [116+]  masterkey blob, then backup, then credhistory, then domainkey
+     * Masterkey file layout (verified against a real Windows 10 file):
+     * [0-3]     version
+     * [4-7]     reserved
+     * [8-11]    reserved
+     * [12-83]   GUID string (UTF-16, 36 chars with dashes)
+     * [84-95]   reserved (3 DWORDs)
+     * [96-103]   QWORD masterkey len
+     * [104-111]  QWORD backupkey len
+     * [112-119]  QWORD credhistory len
+     * [120-127]  QWORD domainkey len
+     * [128+]     masterkey blob, then backup, then credhistory, then domainkey
      */
-    if (data_len < 116) return FALSE;
+    if (data_len < 128) return FALSE;
 
-    /* Extract GUID from bytes 12..75 (64 bytes of wide chars) */
-    wchar_t guid_str[33];
-    memcpy(guid_str, data + 12, 64);
-    guid_str[32] = L'\0';
+    /* Extract GUID — UTF-16 string at offset 12, 36 chars with dashes */
+    if (master_key_guid) {
+        wchar_t guid_str[37];
+        memset(master_key_guid, 0, sizeof(GUID));
+        memcpy(guid_str, data + 12, 72);
+        guid_str[36] = L'\0';
+        wstring_to_guid(guid_str, master_key_guid);
+    }
 
-    /* Parse GUID — this is the file's GUID name, not the struct */
-    /* CLSIDFromString equivalent */
-    /* We'll parse from the wide string */
+    /* Extract lengths (low DWORD of each QWORD — sizes are small) */
+    DWORD mk_size = *(DWORD*)(data + 96);
+    DWORD bk_size = *(DWORD*)(data + 104);
+    DWORD ch_size = *(DWORD*)(data + 112);
+    DWORD dk_size = *(DWORD*)(data + 120);
 
-    /* Extract lengths */
-    DWORD mk_size = *(DWORD*)(data + 84);
-    DWORD bk_size = *(DWORD*)(data + 92);
-    DWORD ch_size = *(DWORD*)(data + 100);
-    DWORD dk_size = *(DWORD*)(data + 108);
+    /* Reject sizes larger than the file — prevents offset overflow below */
+    if (mk_size > (DWORD)data_len || bk_size > (DWORD)data_len ||
+        ch_size > (DWORD)data_len || dk_size > (DWORD)data_len)
+        return FALSE;
 
-    int offset = 116;
+    int offset = 128;
 
     /* Masterkey blob */
     if (mk_size > 0 && offset + (int)mk_size <= data_len) {
@@ -476,6 +502,43 @@ BOOL string_to_guid(const char* str, GUID* out) {
     out->Data2 = (unsigned short)d2;
     out->Data3 = (unsigned short)d3;
     for (int i = 0; i < 8; i++) out->Data4[i] = (BYTE)d4[i];
+    return TRUE;
+}
+
+/* hex_nibble — convert a single hex wchar to its 0-15 value
+ * Args: c = character to convert; returns -1 if not hex */
+static int hex_nibble(wchar_t c) {
+    if (c >= L'0' && c <= L'9') return (int)(c - L'0');
+    if (c >= L'a' && c <= L'f') return (int)(c - L'a' + 10);
+    if (c >= L'A' && c <= L'F') return (int)(c - L'A' + 10);
+    return -1;
+}
+
+/* wstring_to_guid — parse a GUID from a wide string, dashes/braces optional
+ * Args: wstr = input wide string (32 hex chars, dashes ignored), out = GUID to fill */
+BOOL wstring_to_guid(const wchar_t* wstr, GUID* out) {
+    if (!wstr || !out) return FALSE;
+
+    char hex[32];
+    int n = 0;
+    for (const wchar_t* p = wstr; *p; p++) {
+        wchar_t c = *p;
+        if (c == L'-' || c == L'{' || c == L'}' || c == L' ') continue;
+        if (n >= 32 || hex_nibble(c) < 0) return FALSE;
+        hex[n++] = (char)c;
+    }
+    if (n != 32) return FALSE;
+
+    BYTE b[16];
+    for (int i = 0; i < 16; i++) {
+        b[i] = (BYTE)((hex_nibble(hex[i * 2]) << 4) | hex_nibble(hex[i * 2 + 1]));
+    }
+
+    memset(out, 0, sizeof(GUID));
+    out->Data1 = ((DWORD)b[0] << 24) | ((DWORD)b[1] << 16) | ((DWORD)b[2] << 8) | (DWORD)b[3];
+    out->Data2 = (unsigned short)(((DWORD)b[4] << 8) | (DWORD)b[5]);
+    out->Data3 = (unsigned short)(((DWORD)b[6] << 8) | (DWORD)b[7]);
+    memcpy(out->Data4, b + 8, 8);
     return TRUE;
 }
 
